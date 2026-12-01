@@ -25,9 +25,10 @@ app = FastAPI(title="FDE vector lab", version="1.0")
 
 # The portal page calls this service straight from the browser. Allowed origins: the local dev and preview servers and the live portal;
 # add more with VECTOR_LAB_CORS (comma separated). No cookies are used, so credentials stay off.
+# allow_private_network: Chrome sends a "private network" preflight when the https portal calls a service on localhost; without this it gets 400.
 _ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:4173", "http://127.0.0.1:4173", "https://fde-learniing-tracker.vercel.app",
             *[o.strip() for o in os.environ.get("VECTOR_LAB_CORS", "").split(",") if o.strip()]]
-app.add_middleware(CORSMiddleware, allow_origins=_ORIGINS, allow_methods=["GET", "POST", "DELETE"], allow_headers=["content-type", "x-api-key"], allow_credentials=False, max_age=600)
+app.add_middleware(CORSMiddleware, allow_origins=_ORIGINS, allow_methods=["GET", "POST", "DELETE"], allow_headers=["content-type", "x-api-key"], allow_credentials=False, allow_private_network=True, max_age=600)
 _lab: VectorLab | None = None
 _graph = None
 _assistant: Assistant | None = None

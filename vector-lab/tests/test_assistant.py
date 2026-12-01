@@ -307,6 +307,16 @@ def b64(text: str) -> str:
     return base64.b64encode(text.encode()).decode()
 
 
+def test_S13_cors_allows_the_live_portal_and_its_private_network_preflight_but_not_other_sites(api):
+    ask = {"Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "x-api-key", "Access-Control-Request-Private-Network": "true"}
+    live = api.options("/assistant/me", headers={"Origin": "https://fde-learniing-tracker.vercel.app", **ask})
+    assert live.status_code == 200 and live.headers["access-control-allow-origin"] == "https://fde-learniing-tracker.vercel.app"
+    assert live.headers["access-control-allow-private-network"] == "true"
+    assert api.options("/assistant/me", headers={"Origin": "http://localhost:5173", **ask}).status_code == 200
+    evil = api.options("/assistant/me", headers={"Origin": "https://evil.example", **ask})
+    assert "access-control-allow-origin" not in evil.headers, "an unknown site must not be allowed"
+
+
 def test_S12_http_identity_errors_and_request_ids(api):
     r = api.post("/assistant/ask", json={"question": "How long must a password be?"})
     assert r.status_code == 401 and r.json()["error"]["code"] == "unauthorized" and r.json()["error"]["request_id"] == r.headers["X-Request-Id"]
