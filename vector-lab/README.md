@@ -43,6 +43,72 @@ curl -X POST localhost:8100/search -H "content-type: application/json" \
 Filters: `{"region": "UK"}`, `{"year": {"$gte": 2025}}`, `{"$and": [...]}`, `{"$or": [...]}`, `{"department": {"$in": ["hr","it"]}}`, `$ne`, `$gt`, `$lt`, `$lte`.
 Set `VECTOR_LAB_KEY` to require an `X-Api-Key` header.
 
+## MCP server (Week 3, Day 1)
+
+An MCP server over STDIO that exposes the document store through two **read-only** tools. Code: `app/mcp_server.py` (server), `app/mcp_demo.py`
+(the HTTP demo that runs it as a child process), tests: `tests/test_mcp_server.py`. Local only, stdio only, not deployed.
+
+Run it from `vector-lab/` (it waits for a client on stdin; it is not meant to be typed into):
+
+```
+cd vector-lab
+python -m app.mcp_server
+```
+
+| Tool | Input | Output |
+|---|---|---|
+| `search_documents` | `query` (2 to 500 characters), `top_k` (1 to 8, default 3), optional `department`, optional `region` | `{query, count, chunks:[{rank, doc_id, title, part, score, text}]}` |
+| `ask_documents` | `question` (2 to 500 characters) | `{answer, refused, reason, cited, sources:[{n, doc_id, title, score, text}]}`: a cited answer, or the standard refusal when the documents do not say |
+
+Both tools are marked `readOnlyHint`, have JSON Schema for input and output, stop after 10 seconds (`VECTOR_LAB_MCP_TIMEOUT_S`), and return failures as MCP
+errors (`isError`) with a plain message, never a stack trace. There are no write tools. The server refuses to start with `VECTOR_LAB_ENV=production`.
+
+**Who is calling** is set by the environment of the server process, never by arguments (a `user_id`, `role` or `owner` argument is ignored):
+`VECTOR_LAB_MCP_OWNER` (default `local`), `VECTOR_LAB_MCP_DEPARTMENTS` (comma separated), `VECTOR_LAB_MCP_ADMIN=1`. With none of them set it runs in single-user
+local mode (owner `local`, may read every department), like the HTTP service. The `department` and `region` arguments are only narrowing filters ANDed with the
+caller's own access rule (the same rule as the assistant), so they cannot widen access. The database is `VECTOR_LAB_DB_URL` (or `VECTOR_LAB_ALLOW_LOCAL=1`).
+
+Connect **Claude Code** (run from `vector-lab/` so `app` is importable; replace the Python path and the connection string with your own, never paste a real password into a shared file):
+
+```
+cd vector-lab
+claude mcp add vector-lab --env VECTOR_LAB_DB_URL=<your postgres url> --env VECTOR_LAB_MCP_OWNER=<your owner> --env VECTOR_LAB_MCP_DEPARTMENTS=hr,it -- <path-to-python> -m app.mcp_server
+claude mcp list
+```
+
+Claude Code starts the server in the directory where you ran the command. If you add it from another folder, use `claude mcp add-json` with a `cwd` field, or the JSON below.
+
+Connect **Claude Desktop** (`claude_desktop_config.json`; placeholders in angle brackets):
+
+```json
+{
+  "mcpServers": {
+    "vector-lab": {
+      "command": "<path-to-python>",
+      "args": ["-m", "app.mcp_server"],
+      "cwd": "<path-to>/vector-lab",
+      "env": {
+        "VECTOR_LAB_DB_URL": "<your postgres url>",
+        "VECTOR_LAB_MCP_OWNER": "<your owner>",
+        "VECTOR_LAB_MCP_DEPARTMENTS": "hr,it"
+      }
+    }
+  }
+}
+```
+
+If your Claude Desktop version ignores `cwd`, use `"command": "<path-to-python>"` with `"args": ["-c", "import os; os.chdir(r'<path-to>/vector-lab'); import runpy; runpy.run_module('app.mcp_server', run_name='__main__')"]`.
+
+**HTTP demo endpoints** (same `X-Api-Key` / `VECTOR_LAB_USERS` check as the assistant routes, plus a rate limit of 12 calls a minute per caller, `VECTOR_LAB_MCP_RATE`).
+Each call starts the real server as a child process (it inherits only the database URL and the caller's identity, not the service's keys), runs `initialize`, `tools/list` and
+`tools/call` with the official MCP client, and returns the messages it saw as `events`. Starting the server loads the embedding model: expect 5 to 50 seconds per call on a cold machine
+(the overall limit is `VECTOR_LAB_MCP_HTTP_TIMEOUT_S`, default 90).
+
+```
+curl localhost:8100/mcp/info -H "X-Api-Key: <key>"
+curl -X POST localhost:8100/mcp/call -H "X-Api-Key: <key>" -H "content-type: application/json"   -d '{"tool":"search_documents","arguments":{"query":"laptop lock","top_k":3}}'
+```
+
 ## Limits
 
 - Documents are invented; results show how the methods compare here, not on real company documents.
