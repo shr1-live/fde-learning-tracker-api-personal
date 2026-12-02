@@ -277,6 +277,26 @@ class Assistant:
                 "gate": min_score, "generator": generator,
                 "timing_ms": {"retrieve": round(retrieve_ms, 1), "generate": round(reply["generate_ms"], 1), "total": round(total_ms, 1)}}
 
+    def search(self, caller: Caller, query: str, top_k: int = 3, department: str | None = None, region: str | None = None) -> list:
+        """Read-only ranked chunks for a caller (used by the MCP server). Same access rule as `ask`: the department and region
+        arguments are ANDed with it, so they can narrow the result but never widen it. Raises AssistantError for bad settings."""
+        query = (query or "").strip()
+        if not 2 <= len(query) <= 500:
+            raise AssistantError(400, "bad_question", "The query must be between 2 and 500 characters.")
+        if not 1 <= top_k <= 10:
+            raise AssistantError(400, "bad_k", "top_k must be between 1 and 10.")
+        narrow: list[dict] = []
+        if department is not None:
+            if not re.fullmatch(r"[a-z0-9_-]{2,30}", department):
+                raise AssistantError(400, "bad_department", "The department name is not valid.")
+            narrow.append({"department": department})
+        if region is not None:
+            if not 1 <= len(region) <= 30:
+                raise AssistantError(400, "bad_region", "The region is not valid.")
+            narrow.append({"region": region})
+        hits, _ = self._retrieve(caller, query, "hybrid", top_k, {"$and": narrow} if narrow else None)
+        return hits
+
     def _check_ask_settings(self, question: str, k: int, min_score: float) -> None:
         if not 2 <= len(question) <= 500:
             raise AssistantError(400, "bad_question", "The question must be between 2 and 500 characters.")
