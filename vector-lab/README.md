@@ -45,6 +45,35 @@ Set `VECTOR_LAB_KEY` to require an `X-Api-Key` header.
 
 ## MCP server (Week 3, Day 1)
 
+### Demo runbook (live demo on this laptop)
+
+Proven on Windows 11 with the real service, the real page and Chrome (numbers below are measured, see `docs/evidence/week3-day1-mcp.md`).
+
+1. **Start the service** (terminal 1, from `vector-lab/`; PowerShell). `VECTOR_LAB_CORS` must contain the origin the portal runs on, because the browser calls the service directly (the built-in list has 5173 and 4173, not 5188):
+   ```
+   cd vector-lab
+   $env:VECTOR_LAB_ALLOW_LOCAL = "1"                    # local embedded Postgres (data/pg), or set VECTOR_LAB_DB_URL instead
+   $env:VECTOR_LAB_CORS = "http://localhost:5188"       # the portal's address; never "*"
+   .venv\Scripts\uvicorn app.server:app --port 8100
+   ```
+2. **Load the sample documents into the assistant store** (terminal 2, once; it is kept in the database). The MCP tools read the assistant store (owner `local`), NOT the store of the Vector search tab, so `POST /documents/sample` is the wrong call here (the search returns 0 chunks):
+   ```
+   curl -X POST localhost:8100/assistant/sample
+   ```
+3. **Start the portal** (terminal 3, in the web repo): `npm run dev -- --port 5188 --strictPort`, open `http://localhost:5188/lab?tab=mcp` and sign in with the dev email.
+4. **Warm up before the audience arrives**: click **Discover tools** once. The first call starts the MCP server (imports and the embedding model): about 8 to 10 s here, up to about a minute on a cold machine or the first run (the page says so after 3 s). The service then keeps that one server process, so every later call takes about 0.3 to 1.5 s. The process is replaced if it dies and closed when the service stops.
+5. **Two minute click path** (the page, tab MCP):
+   1. **Discover tools**: "Connected", two tools, read only, schemas (open "Input schema").
+   2. Tool `search_documents`, query "Can I work from home?", Top K 4, **Call the tool**: ranked chunks, and under "What happened" the real protocol events (initialize, tools/list, tools/call). On a reused session the three initialize lines are marked `session reused`.
+   3. Tool `ask_documents`, question "How many days of paid annual leave do I get?": a cited answer with its sources.
+   4. Same tool, question "What is the CEO salary?": the standard refusal ("not enough evidence"), not a guess.
+   5. **Try an unsafe call** (`top_k: 500`, `role: "admin"`): the server refuses the range error; the `role` argument is ignored, identity comes only from the server's environment.
+   6. Say: this is the same server a host can start itself. Now connect Claude Code or Claude Desktop (below) and ask the same question, "How many days of paid annual leave do I get?": the host lists the same two tools and calls them.
+6. **Connect the host** (needs your own Python path and DB URL; `claude mcp list` should then show `vector-lab` as connected): the Claude Code and Claude Desktop settings are in the next section. The host starts its own server process; it does not share the one the service keeps.
+7. **If something fails**: "Cannot reach the vector service" = service not running, wrong port or the origin is missing from `VECTOR_LAB_CORS`. "0 chunks" = step 2 was skipped. Slow first call = step 4, not an error. After the demo: stop uvicorn (Ctrl+C closes the MCP process too) and the portal.
+
+Settings: `VECTOR_LAB_MCP_REUSE=0` turns the session reuse off (every call starts its own process, 8 to 10 s each); `VECTOR_LAB_MCP_HTTP_TIMEOUT_S` (default 90) is the overall limit of one call.
+
 An MCP server over STDIO that exposes the document store through two **read-only** tools. Code: `app/mcp_server.py` (server), `app/mcp_demo.py`
 (the HTTP demo that runs it as a child process), tests: `tests/test_mcp_server.py`. Local only, stdio only, not deployed.
 
@@ -100,8 +129,7 @@ Connect **Claude Desktop** (`claude_desktop_config.json`; placeholders in angle 
 If your Claude Desktop version ignores `cwd`, use `"command": "<path-to-python>"` with `"args": ["-c", "import os; os.chdir(r'<path-to>/vector-lab'); import runpy; runpy.run_module('app.mcp_server', run_name='__main__')"]`.
 
 **HTTP demo endpoints** (same `X-Api-Key` / `VECTOR_LAB_USERS` check as the assistant routes, plus a rate limit of 12 calls a minute per caller, `VECTOR_LAB_MCP_RATE`).
-Each call starts the real server as a child process (it inherits only the database URL and the caller's identity, not the service's keys), runs `initialize`, `tools/list` and
-`tools/call` with the official MCP client, and returns the messages it saw as `events`. Starting the server loads the embedding model: expect 5 to 50 seconds per call on a cold machine
+The service runs the real server as ONE long-lived child process (it inherits only the database URL and the caller's identity, not the service's keys), kept under a lock, restarted if it dies or when another identity calls, and closed when the service stops. Each call runs `tools/list` and `tools/call` with the official MCP client and returns the messages it saw as `events`; `initialize` happens when the child starts, and later calls show those handshake messages again marked `session reused`. Starting the child loads the embedding model: about 8 to 10 s here, up to about 50 s on a cold machine; calls on the running child take about 0.3 to 1.5 s
 (the overall limit is `VECTOR_LAB_MCP_HTTP_TIMEOUT_S`, default 90).
 
 ```

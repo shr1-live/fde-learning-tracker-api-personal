@@ -9,16 +9,24 @@ Safety:
   * a hard time limit covers start, handshake and call; the child is killed when it ends
   * values of keys that look like secrets are replaced by *** in the echoed request and the event summaries
   * calls are rate limited per caller and at most MAX_PARALLEL run at once (starting a process costs real memory)
+
+Session reuse (default on, VECTOR_LAB_MCP_REUSE=0 turns it off): starting the child costs 5 to 50 seconds (imports and the embedding model), so
+the service keeps ONE long-lived child, guarded by a lock. A call from the same identity (owner, departments, admin, database) reuses it
+(about a second per call); another identity, a dead child or a timeout closes it and starts a new one; it is closed when the service stops.
+Every call still returns the real protocol messages of THAT call (tools/list and tools/call). The initialize messages of a reused session
+happened earlier, so they are shown again with the summary prefixed "session reused" (their t_ms is 0): they are labelled, not faked.
 """
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import os
 import re
 import sys
 import threading
 import time
+from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import timedelta
 from typing import Any
 
@@ -35,6 +43,10 @@ MAX_PARALLEL = 2
 TOTAL_TIMEOUT_S = float(os.environ.get("VECTOR_LAB_MCP_HTTP_TIMEOUT_S", "90"))
 _SECRET_KEY = re.compile(r"key|token|secret|password|passwd|authorization|credential", re.I)
 _PARALLEL = threading.BoundedSemaphore(MAX_PARALLEL)
+
+
+def reuse_enabled() -> bool:
+    return os.environ.get("VECTOR_LAB_MCP_REUSE", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 # ---------------------------------------------------------------- rate limit
@@ -170,10 +182,21 @@ def _summary(method: str, data: dict, is_response: bool) -> str:
     return "ok"
 
 
-class _Spy:
-    """Wraps one end of the stdio streams and records every message that passes through."""
+class _Hub:
+    """Where the spies write: the recorder of the call that is running now (None between calls)."""
 
-    def __init__(self, inner, rec: _Recorder, direction: str):
+    def __init__(self, rec: _Recorder | None = None):
+        self.rec = rec
+
+    def add(self, direction: str, message: Any) -> None:
+        if self.rec is not None:
+            self.rec.add(direction, message)
+
+
+class _Spy:
+    """Wraps one end of the stdio streams and records every message that passes through (into a _Recorder or a _Hub)."""
+
+    def __init__(self, inner, rec: "_Recorder | _Hub", direction: str):
         self._inner, self._rec, self._dir = inner, rec, direction
 
     async def send(self, item) -> None:
@@ -221,8 +244,206 @@ def _run_loop(coro):
         loop.close()
 
 
-def _session(caller: Caller, tool: str | None, arguments: dict | None) -> tuple[dict, _Recorder, str | None]:
-    """Returns (data, recorder, failure). failure is None, "timeout" or "unavailable"."""
+def _tool_info(t) -> dict:
+    return {"name": t.name, "description": t.description or "", "input_schema": t.inputSchema, "read_only": bool(t.annotations and t.annotations.readOnlyHint)}
+
+
+class _Child:
+    """ONE long-lived MCP stdio child with its own event loop thread. Created, used and closed under _child_lock."""
+
+    def __init__(self, key: tuple, params: StdioServerParameters):
+        self.key, self.params, self.hub = key, params, _Hub()
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.task: asyncio.Task | None = None
+        self.stop: asyncio.Event | None = None
+        self.session: ClientSession | None = None
+        self.thread: threading.Thread | None = None
+        self.ready = threading.Event()
+        self.error: BaseException | None = None
+        self.dead = False
+        self.handshake: list[dict] = []   # the real initialize messages of the start, kept to be shown (labelled) on later calls
+        self.tools: list[dict] = []
+        self.server_name = self.server_version = ""
+        self.rec0: _Recorder | None = None
+        self.started = time.monotonic()
+        self.calls = 0
+
+    async def _main(self) -> None:
+        self.stop = asyncio.Event()
+        try:
+            with open(os.devnull, "w") as errlog:
+                async with stdio_client(self.params, errlog=errlog) as (read, write):
+                    async with ClientSession(_Spy(read, self.hub, "server->client"), _Spy(write, self.hub, "client->server")) as session:
+                        rec = self.rec0 = _Recorder()
+                        self.hub.rec = rec
+                        init = await session.initialize()
+                        self.server_name, self.server_version = init.serverInfo.name, init.serverInfo.version
+                        self.tools = [_tool_info(t) for t in (await session.list_tools()).tools]
+                        self.handshake = [e for e in rec.events if e["method"] in ("initialize", "notifications/initialized")]
+                        self.hub.rec = None
+                        self.session = session
+                        self.ready.set()
+                        await self.stop.wait()
+        except BaseException as e:  # a child that died, a closed pipe, a cancelled start
+            self.error = e
+        finally:
+            self.dead = True
+            self.session = None
+            self.ready.set()
+
+    def _thread_main(self) -> None:
+        loop = asyncio.ProactorEventLoop() if sys.platform == "win32" else asyncio.new_event_loop()  # subprocesses need Proactor on Windows
+        self.loop = loop
+        try:
+            self.task = loop.create_task(self._main())
+            loop.run_until_complete(self.task)
+        except BaseException:
+            pass
+        finally:
+            self.dead = True
+            self.ready.set()
+            try:
+                loop.close()
+            except Exception:
+                pass
+
+    def start(self, timeout: float) -> None:
+        """Raises asyncio.TimeoutError when the child is not ready in time, RuntimeError when it fails to start."""
+        self.thread = threading.Thread(target=self._thread_main, name="mcp-child", daemon=True)
+        self.thread.start()
+        ready = self.ready.wait(timeout)
+        if not ready:
+            self.close()
+            raise asyncio.TimeoutError()
+        if self.dead or self.session is None:
+            self.close()
+            raise RuntimeError("the MCP child did not start")
+
+    def alive(self) -> bool:
+        return not self.dead and self.thread is not None and self.thread.is_alive() and self.session is not None
+
+    def run(self, coro_fn, timeout: float):
+        """Runs coro_fn() on the child's loop. A timeout cancels it; the caller then closes the child (it may be stuck)."""
+        fut = asyncio.run_coroutine_threadsafe(coro_fn(), self.loop)
+        try:
+            return fut.result(timeout)
+        except BaseException:
+            fut.cancel()
+            raise
+
+    def close(self) -> None:
+        self.dead = True
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            try:
+                if self.session is not None and self.stop is not None:
+                    loop.call_soon_threadsafe(self.stop.set)
+                elif self.task is not None:
+                    loop.call_soon_threadsafe(self.task.cancel)
+            except RuntimeError:
+                pass
+        t = self.thread
+        if t is not None and t is not threading.current_thread():
+            t.join(10)
+
+
+_child_lock = threading.Lock()
+_child: _Child | None = None
+
+
+def shutdown_session() -> None:
+    """Closes the reused child (service shutdown, tests). Safe to call at any time and more than once."""
+    global _child
+    c, _child = _child, None
+    if c is not None:
+        c.close()
+
+
+atexit.register(shutdown_session)
+
+
+def session_status() -> dict:
+    c = _child
+    return {"running": bool(c and c.alive()), "calls": c.calls if c else 0, "age_s": round(time.monotonic() - c.started, 1) if c and c.alive() else None}
+
+
+def _identity(caller: Caller, db_url: str) -> tuple:
+    return (caller.owner, tuple(caller.departments), bool(caller.admin), db_url)
+
+
+def _reused_events(c: _Child) -> list[dict]:
+    age = round(time.monotonic() - c.started)
+    return [{**e, "t_ms": 0.0, "summary": f"session reused: {e['summary']} (handshake done {age} s ago)"} for e in c.handshake]
+
+
+def _session_reused(caller: Caller, tool: str | None, arguments: dict | None, db_url: str, deadline: float) -> tuple[dict, list[dict], str | None]:
+    """The same contract as the one-shot path, on the long-lived child. Holds _child_lock for the whole call (calls take turns)."""
+    global _child
+    out: dict = {}
+    key = _identity(caller, db_url)
+    if not _child_lock.acquire(timeout=max(0.1, deadline - time.monotonic())):
+        raise AssistantError(429, "busy", "Another MCP call is still running. Try again in a moment.")
+    try:
+        for attempt in (1, 2):
+            c, fresh = _child, False
+            if c is None or c.key != key or not c.alive():
+                if c is not None:
+                    c.close()
+                    _child = None
+                c = _Child(key, server_params(caller, db_url))
+                try:
+                    c.start(max(0.1, deadline - time.monotonic()))
+                except asyncio.TimeoutError:
+                    return out, [], "timeout"
+                except BaseException as e:
+                    print(f"vector-lab mcp demo: {type(e).__name__}", file=sys.stderr)
+                    return out, [], "unavailable"
+                _child, fresh = c, True
+            rec = _Recorder()
+            if fresh and c.rec0 is not None:
+                rec.t0 = c.rec0.t0  # the call continues the timeline of the real handshake
+            reused = not fresh
+
+            async def go(c=c, rec=rec, reused=reused):
+                c.hub.rec = rec
+                try:
+                    if reused:
+                        out["tools"] = [_tool_info(t) for t in (await c.session.list_tools()).tools]
+                    else:
+                        out["tools"] = c.tools
+                    out["server_name"], out["server_version"] = c.server_name, c.server_version
+                    if tool:
+                        res = await c.session.call_tool(tool, arguments or {}, read_timeout_seconds=timedelta(seconds=max(1.0, deadline - time.monotonic())))
+                        out["is_error"] = bool(res.isError)
+                        out["structured"] = res.structuredContent
+                        out["text"] = "".join(getattr(x, "text", "") for x in res.content)
+                finally:
+                    c.hub.rec = None
+
+            head = (c.rec0.events if c.rec0 else []) if fresh else _reused_events(c)
+            try:
+                c.run(go, max(0.01, deadline - time.monotonic()))
+                c.calls += 1
+                return out, head + rec.events, None
+            except (asyncio.TimeoutError, TimeoutError, FutureTimeout):
+                c.close()
+                _child = None
+                return out, head + rec.events, "timeout"
+            except BaseException as e:  # the child died or the pipe broke: drop it; a reused child gets one retry on a fresh start
+                print(f"vector-lab mcp demo: {type(e).__name__}", file=sys.stderr)
+                c.close()
+                _child = None
+                out.clear()
+                if reused and attempt == 1 and time.monotonic() < deadline:
+                    continue
+                return out, head + rec.events, "unavailable"
+        return out, [], "unavailable"
+    finally:
+        _child_lock.release()
+
+
+def _session(caller: Caller, tool: str | None, arguments: dict | None) -> tuple[dict, list[dict], str | None]:
+    """Returns (data, events, failure). failure is None, "timeout" or "unavailable"."""
     if os.environ.get("VECTOR_LAB_ENV", "").strip().lower() == "production":
         raise AssistantError(403, "disabled", "The MCP demo is disabled when VECTOR_LAB_ENV=production.")
     if not _PARALLEL.acquire(blocking=False):
@@ -230,6 +451,8 @@ def _session(caller: Caller, tool: str | None, arguments: dict | None) -> tuple[
     rec, out, failure = _Recorder(), {}, None
     try:
         db_url = database_url(allow_local=os.environ.get("VECTOR_LAB_ALLOW_LOCAL") == "1")
+        if reuse_enabled():
+            return _session_reused(caller, tool, arguments, db_url, time.monotonic() + TOTAL_TIMEOUT_S)
         params = server_params(caller, db_url)
         try:
             _run_loop(asyncio.wait_for(_talk(params, tool, arguments, rec, out), TOTAL_TIMEOUT_S))
@@ -240,7 +463,7 @@ def _session(caller: Caller, tool: str | None, arguments: dict | None) -> tuple[
             failure = "unavailable"
     finally:
         _PARALLEL.release()
-    return out, rec, failure
+    return out, rec.events, failure
 
 
 # ---------------------------------------------------------------- the two endpoints' logic
@@ -254,8 +477,8 @@ def info(caller: Caller) -> dict:
 
 def call(caller: Caller, tool: str, arguments: dict) -> tuple[int, dict]:
     started = time.perf_counter()
-    out, rec, failure = _session(caller, tool, arguments)
-    body: dict = {"ok": False, "tool": tool, "events": rec.events, "request": {"tool": tool, "arguments": redact(arguments)}}
+    out, events, failure = _session(caller, tool, arguments)
+    body: dict = {"ok": False, "tool": tool, "events": events, "request": {"tool": tool, "arguments": redact(arguments)}}
     status = 200
     if failure:
         status = 504 if failure == "timeout" else 502

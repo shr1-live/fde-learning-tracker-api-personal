@@ -24,6 +24,7 @@ from .graph import build, run
 from . import mcp_demo
 
 app = FastAPI(title="FDE vector lab", version="1.0")
+app.router.on_shutdown.append(mcp_demo.shutdown_session)  # closes the reused MCP child process when the service stops
 
 # The portal page calls this service straight from the browser. Allowed origins: the local dev and preview servers and the live portal;
 # add more with VECTOR_LAB_CORS (comma separated). No cookies are used, so credentials stay off.

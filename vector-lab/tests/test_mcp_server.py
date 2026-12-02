@@ -326,6 +326,123 @@ def test_H09_rate_limit_and_production_switch(client, monkeypatch):
 
 
 def test_H10_a_slow_server_hits_the_hard_timeout_and_is_reported(client, monkeypatch):
+    mcp_demo.shutdown_session()  # a warm reused child would answer inside 0.5 s: start cold
     monkeypatch.setattr(mcp_demo, "TOTAL_TIMEOUT_S", 0.5)  # shorter than starting the child (model load), so the limit must fire
     r = client.post("/mcp/call", json={"tool": "search_documents", "arguments": {"query": "laptop"}}, headers=ADMIN_H)
     assert r.status_code == 504 and r.json()["ok"] is False and r.json()["error"]["code"] == "timeout"
+
+
+# ============================================================ session reuse: one long-lived child, restart, shutdown
+def child_pids() -> set[int]:
+    import psutil
+    out = set()
+    for ch in psutil.Process().children(recursive=False):  # the direct child only (a Windows venv launcher starts one more process below it)
+        try:
+            if "app.mcp_server" in " ".join(ch.cmdline()):
+                out.add(ch.pid)
+        except psutil.Error:
+            pass
+    return out
+
+
+def call_search(client, headers=ADMIN_H, q="how long must a password be"):
+    r = client.post("/mcp/call", json={"tool": "search_documents", "arguments": {"query": q, "top_k": 2}}, headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+@pytest.fixture
+def cold(monkeypatch):
+    monkeypatch.setenv("VECTOR_LAB_MCP_REUSE", "1")
+    mcp_demo.shutdown_session()
+    yield
+    mcp_demo.shutdown_session()
+
+
+def test_R01_the_second_call_reuses_the_child_and_labels_the_old_handshake(client, cold):
+    first = call_search(client)
+    pids = child_pids()
+    assert len(pids) == 1 and not first["events"][0]["summary"].startswith("session reused")
+    second = call_search(client, q="after how many minutes does a laptop lock")
+    assert child_pids() == pids  # the same process answered
+    assert second["ok"] and second["result"]["count"] == 2
+    assert second["duration_ms"] < first["duration_ms"]
+    ev = second["events"]
+    assert [(e["direction"], e["method"]) for e in ev] == [(e["direction"], e["method"]) for e in first["events"]]  # same protocol steps
+    assert [e["summary"].startswith("session reused") for e in ev] == [True, True, True, False, False, False, False]
+    assert ev[3]["method"] == "tools/list" and ev[5]["method"] == "tools/call" and ev[-1]["summary"] == "2 chunks"
+    assert [e["t_ms"] for e in ev] == sorted(e["t_ms"] for e in ev)
+    assert mcp_demo.session_status()["running"] is True and mcp_demo.session_status()["calls"] == 2
+    assert client.get("/mcp/info", headers=ADMIN_H).status_code == 200 and child_pids() == pids
+
+
+def test_R02_a_dead_child_is_replaced_on_the_next_call(client, cold):
+    import psutil
+    call_search(client)
+    (pid,) = child_pids()
+    psutil.Process(pid).kill()
+    psutil.Process(pid).wait(10)
+    again = call_search(client)
+    assert again["ok"] and again["result"]["count"] == 2
+    new = child_pids()
+    assert len(new) == 1 and pid not in new
+    assert not again["events"][0]["summary"].startswith("session reused")  # a real new handshake
+    assert call_search(client)["events"][0]["summary"].startswith("session reused")
+
+
+def test_R03_shutdown_closes_the_child_and_is_safe_to_repeat(client, cold):
+    import psutil
+    call_search(client)
+    (pid,) = child_pids()
+    mcp_demo.shutdown_session()
+    mcp_demo.shutdown_session()
+    assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+    assert mcp_demo.session_status()["running"] is False
+    assert call_search(client)["ok"]  # starts a new one when needed
+
+
+def test_R04_the_service_shutdown_hook_closes_the_child(url, monkeypatch, cold):
+    import psutil
+    users = {"k-admin": {"owner": OWNER, "departments": [], "admin": True}}
+    monkeypatch.setenv("VECTOR_LAB_USERS", json.dumps(users))
+    monkeypatch.setenv("VECTOR_LAB_DB_URL", url)
+    monkeypatch.setenv("VECTOR_LAB_MCP_RATE", "1000")
+    monkeypatch.setattr(mcp_demo, "_limiter", None)
+    with TestClient(server.app) as c:
+        call_search(c)
+        (pid,) = child_pids()
+    assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+    assert mcp_demo.session_status()["running"] is False
+
+
+def test_R05_another_identity_gets_its_own_child_and_never_the_old_identity(client, cold):
+    admin = call_search(client, q="annual leave days holiday")
+    (pid,) = child_pids()
+    it = call_search(client, headers={"X-Api-Key": "k-it"}, q="annual leave days holiday")
+    (pid2,) = child_pids()
+    assert pid2 != pid  # one child at a time, restarted for the new identity
+    assert not it["events"][0]["summary"].startswith("session reused")
+    assert {c["doc_id"] for c in it["result"]["chunks"]} <= {"remote-all-2025", "remote-de-2025", "incident-all-2025"}
+    assert admin["ok"]
+
+
+def test_R06_a_timeout_closes_the_child_and_the_next_call_starts_a_new_one(client, cold):
+    call_search(client)
+    assert child_pids()
+    orig = mcp_demo.TOTAL_TIMEOUT_S
+    mcp_demo.TOTAL_TIMEOUT_S = 0.0  # no time left: the limit must fire on the warm child
+    try:
+        r = client.post("/mcp/call", json={"tool": "search_documents", "arguments": {"query": "laptop"}}, headers=ADMIN_H)
+    finally:
+        mcp_demo.TOTAL_TIMEOUT_S = orig
+    assert r.status_code == 504 and r.json()["error"]["code"] == "timeout"
+    assert mcp_demo.session_status()["running"] is False and not child_pids()
+    again = call_search(client)
+    assert again["ok"] and not again["events"][0]["summary"].startswith("session reused")
+
+
+def test_R07_reuse_can_be_switched_off(client, monkeypatch):
+    mcp_demo.shutdown_session()
+    monkeypatch.setenv("VECTOR_LAB_MCP_REUSE", "0")
+    d = call_search(client)
+    assert d["ok"] and not child_pids() and mcp_demo.session_status()["running"] is False
