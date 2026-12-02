@@ -13,6 +13,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from .assistant import MAX_BYTES, Assistant, AssistantError, Caller, RequestLog, load_users, new_request_id
@@ -20,8 +21,10 @@ from .corpus import DOCS
 from .db import ROOT, database_url
 from .engine import MODES, VectorLab
 from .graph import build, run
+from . import mcp_demo
 
 app = FastAPI(title="FDE vector lab", version="1.0")
+app.router.on_shutdown.append(mcp_demo.shutdown_session)  # closes the reused MCP child process when the service stops
 
 # The portal page calls this service straight from the browser. Allowed origins: the local dev and preview servers and the live portal;
 # add more with VECTOR_LAB_CORS (comma separated). No cookies are used, so credentials stay off.
@@ -218,3 +221,24 @@ def assistant_ask(body: AskIn, request: Request, caller: Caller = Depends(identi
 @app.get("/assistant/log")
 def assistant_log(n: int = 20, caller: Caller = Depends(identify)):
     return assistant().log.recent(caller.owner, max(1, min(n, 100)))
+
+
+# ---------------------------------------------------------------- Week 3, Day 1: the MCP demo (the real stdio server, run as a child process)
+def mcp_caller(caller: Caller = Depends(identify)) -> Caller:
+    """Same key/users check as the other assistant routes, plus a per-caller rate limit (each call starts a process)."""
+    mcp_demo.rate_limit(caller)
+    return caller
+
+
+@app.get("/mcp/info")
+def mcp_info(caller: Caller = Depends(mcp_caller)):
+    return mcp_demo.info(caller)
+
+
+@app.post("/mcp/call")
+async def mcp_call(request: Request, caller: Caller = Depends(mcp_caller)):
+    if int(request.headers.get("content-length") or 0) > mcp_demo.MAX_BODY_BYTES:
+        raise AssistantError(413, "too_large", "The request body is too large.")
+    tool, arguments = mcp_demo.parse_call_body(await request.body())
+    status, body = await run_in_threadpool(mcp_demo.call, caller, tool, arguments)
+    return JSONResponse(body, status_code=status)
