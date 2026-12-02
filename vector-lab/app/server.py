@@ -21,7 +21,7 @@ from .corpus import DOCS
 from .db import ROOT, database_url
 from .engine import MODES, VectorLab
 from .graph import build, run
-from . import mcp_demo
+from . import agent, mcp_demo
 
 app = FastAPI(title="FDE vector lab", version="1.0")
 app.router.on_shutdown.append(mcp_demo.shutdown_session)  # closes the reused MCP child process when the service stops
@@ -242,3 +242,23 @@ async def mcp_call(request: Request, caller: Caller = Depends(mcp_caller)):
     tool, arguments = mcp_demo.parse_call_body(await request.body())
     status, body = await run_in_threadpool(mcp_demo.call, caller, tool, arguments)
     return JSONResponse(body, status_code=status)
+
+
+# ---------------------------------------------------------------- Week 3, Day 2: a small agent (observe, decide, act) over the same two read-only tools
+def agent_caller(caller: Caller = Depends(identify)) -> Caller:
+    """Same key/users check as the MCP routes, plus the per-caller rate limit (VECTOR_LAB_AGENT_RATE, default 12 per minute)."""
+    agent.rate_limit(caller)
+    return caller
+
+
+@app.get("/agent/info")
+def agent_info(caller: Caller = Depends(agent_caller)):
+    return agent.info()
+
+
+@app.post("/agent/run")
+async def agent_run(request: Request, caller: Caller = Depends(agent_caller)):
+    if int(request.headers.get("content-length") or 0) > agent.MAX_BODY_BYTES:
+        raise AssistantError(413, "too_large", "The request body is too large.")
+    body = agent.parse_run_body(await request.body())
+    return await run_in_threadpool(agent.run_for_caller, assistant(), caller, body)

@@ -54,8 +54,8 @@ class RateLimiter:
     """A sliding window per caller, in memory (one process). The service has no shared rate limit for its other routes; this one exists
     because each call starts a process."""
 
-    def __init__(self, limit: int, window_s: float = 60.0):
-        self.limit, self.window, self._hits, self._lock = limit, window_s, {}, threading.Lock()
+    def __init__(self, limit: int, window_s: float = 60.0, what: str = "MCP calls"):
+        self.limit, self.window, self.what, self._hits, self._lock = limit, window_s, what, {}, threading.Lock()
 
     def check(self, who: str) -> None:
         now = time.monotonic()
@@ -63,7 +63,7 @@ class RateLimiter:
             hits = [t for t in self._hits.get(who, []) if now - t < self.window]
             if len(hits) >= self.limit:
                 self._hits[who] = hits
-                raise AssistantError(429, "rate_limited", f"At most {self.limit} MCP calls per minute. Try again in a moment.")
+                raise AssistantError(429, "rate_limited", f"At most {self.limit} {self.what} per minute. Try again in a moment.")
             hits.append(now)
             self._hits[who] = hits
 

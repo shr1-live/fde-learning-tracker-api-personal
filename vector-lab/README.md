@@ -137,6 +137,19 @@ curl localhost:8100/mcp/info -H "X-Api-Key: <key>"
 curl -X POST localhost:8100/mcp/call -H "X-Api-Key: <key>" -H "content-type: application/json"   -d '{"tool":"search_documents","arguments":{"query":"laptop lock","top_k":3}}'
 ```
 
+## Agent (Week 3, Day 2)
+
+A small single agent in `app/agent.py`: observe, decide, act, repeat. Tools: the same two read-only functions as the MCP server (`search_documents`, `ask_documents`), run as the authenticated caller. Default decider: a deterministic script (no model, no key). Optional: `VECTOR_LAB_AGENT_DECIDER=ollama` (local model; not run in the proof, see `docs/evidence/week3-day2-agent.md`).
+
+- `GET /agent/info` the allowed tools, the limits, the stop reasons.
+- `POST /agent/run` body `{"question": "...", "max_steps": 1..6 (optional, can only lower the limit)}`; returns `{stop_reason, answer, steps, decider, limits, duration_ms}`. Stop reason is one of `answered`, `refused`, `step_limit`, `time_limit`, `tool_error`.
+- Limits (environment): `VECTOR_LAB_AGENT_MAX_STEPS` (default 6, 1 to 10), `VECTOR_LAB_AGENT_TIME_S` (default 30, 0.05 to 120), `VECTOR_LAB_AGENT_RATE` (runs per minute per caller, default 12). Disabled when `VECTOR_LAB_ENV=production`.
+- Same demo set-up as the MCP section (load documents with `POST /assistant/sample`), then `http://localhost:5188/lab?tab=agent`.
+
+```
+curl -X POST localhost:8100/agent/run -H "content-type: application/json" -d '{"question":"After how many minutes does a company laptop lock itself?"}'
+```
+
 ## Limits
 
 - Documents are invented; results show how the methods compare here, not on real company documents.
