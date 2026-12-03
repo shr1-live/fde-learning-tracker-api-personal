@@ -186,7 +186,7 @@ def test_S03_a_callers_filter_can_only_narrow_never_widen(asst):
 def test_S04_you_cannot_add_documents_to_a_department_you_are_not_in(asst):
     hr = Caller(uid(), ("hr",))
     with pytest.raises(AssistantError) as e:
-        txt(asst, hr, "payroll.txt", "Salary bands are reviewed once a year in March for every employee.", department="finance")
+        txt(asst, hr, "budget.txt", "Budget plans are reviewed once a year in March for every team.", department="finance")
     assert e.value.status == 403 and e.value.code == "department_not_allowed"
     assert txt(asst, hr, "leave.txt", "Employees get 24 days of annual leave in the first year of work.")["department"] == "hr"
 
