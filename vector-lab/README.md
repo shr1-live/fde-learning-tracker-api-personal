@@ -66,7 +66,7 @@ Proven on Windows 11 with the real service, the real page and Chrome (numbers be
    1. **Discover tools**: "Connected", two tools, read only, schemas (open "Input schema").
    2. Tool `search_documents`, query "Can I work from home?", Top K 4, **Call the tool**: ranked chunks, and under "What happened" the real protocol events (initialize, tools/list, tools/call). On a reused session the three initialize lines are marked `session reused`.
    3. Tool `ask_documents`, question "How many days of paid annual leave do I get?": a cited answer with its sources.
-   4. Same tool, question "What is the CEO salary?": the standard refusal ("not enough evidence"), not a guess.
+   4. Same tool, question "What is the airspeed velocity of an unladen swallow?": the standard refusal ("not enough evidence"), not a guess.
    5. **Try an unsafe call** (`top_k: 500`, `role: "admin"`): the server refuses the range error; the `role` argument is ignored, identity comes only from the server's environment.
    6. Say: this is the same server a host can start itself. Now connect Claude Code or Claude Desktop (below) and ask the same question, "How many days of paid annual leave do I get?": the host lists the same two tools and calls them.
 6. **Connect the host** (needs your own Python path and DB URL; `claude mcp list` should then show `vector-lab` as connected): the Claude Code and Claude Desktop settings are in the next section. The host starts its own server process; it does not share the one the service keeps.
